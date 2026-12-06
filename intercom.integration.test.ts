@@ -6069,6 +6069,69 @@ test("session replacement flushes a terminal outcome for a pending wake cohort",
   }
 });
 
+test("a wake held during a busy run starts exactly one turn after the run settles", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  let running = false;
+  const harness = createExtensionHarness("busy-held-wake", { hasUI: true, isIdle: () => !running });
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "busy-held") receipts.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "busy-held-wake");
+
+    await harness.emitLifecycle("agent_start");
+    running = true;
+    assert.equal((await planner.send(worker.id, { messageId: "busy-held", text: "Wake during a run" })).delivered, true);
+    await waitForCondition(() => receipts.some((receipt) => receipt.startsWith("queued:")), "the held receipt");
+    assert.equal(harness.sentMessages.length, 0, "a held wake is not injected while the run is active");
+
+    running = false;
+    await harness.emitLifecycle("agent_end");
+    await waitForCondition(() => harness.sentMessages.length === 1, "post-settle injection");
+    await waitForCondition(() => receipts.includes("injected"), "the injected receipt");
+    assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true }, "the settle delivers exactly one triggered turn");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a noWake message during a busy run is not held as a wake", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  let running = false;
+  const harness = createExtensionHarness("busy-nowake", { hasUI: true, isIdle: () => !running });
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "busy-nowake") receipts.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "busy-nowake");
+
+    await harness.emitLifecycle("agent_start");
+    running = true;
+    assert.equal((await planner.send(worker.id, { messageId: "busy-nowake", text: "fyi", noWake: true })).delivered, true);
+    await waitForCondition(() => receipts.includes("injected"), "the noWake injection is not held");
+    assert.equal(harness.sentMessages.length, 1, "a noWake message keeps its existing busy delivery");
+    running = false;
+    await harness.emitLifecycle("agent_end");
+    assert.equal(harness.sentMessages.length, 1, "settle does not re-deliver a noWake message");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("async ask can be replied to later from the single pending ask fallback", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const replyTracker = new ReplyTracker();

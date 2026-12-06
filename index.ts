@@ -755,6 +755,26 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   let agentRunning = false;
   const heldInboundMessages: InboundMessageEntry[] = [];
   let heldInboundTimer: NodeJS.Timeout | null = null;
+  // Wake-eligible messages arriving while a run is active are held until an authoritative
+  // settle: a mid-run custom injection is not provably consumed by the running turn, and
+  // direct delivery neither wakes the session nor reports a deferral. This queue is drained
+  // on agent_end and on teardown; it never schedules a timer of its own.
+  const busyHeldWakeMessages: InboundMessageEntry[] = [];
+  function flushBusyHeldWakeMessages(): void {
+    if (busyHeldWakeMessages.length === 0) return;
+    const ctx = runtimeContext;
+    if (!ctx || !getLiveContext(ctx, runtimeGeneration) || agentRunning || !ctx.isIdle()) return;
+    while (busyHeldWakeMessages.length > 0) {
+      // The first delivery wakes the session; later eligible entries coalesce into that
+      // pending wake instead of starting competing turns.
+      deliverIncomingBrokerMessage(busyHeldWakeMessages.shift()!, ctx, runtimeGeneration);
+    }
+  }
+  function drainBusyHeldWakeMessages(detail: string): void {
+    for (const entry of busyHeldWakeMessages.splice(0)) {
+      emitMessageReceipt(entry.message.id, "expired", detail);
+    }
+  }
   // Terminal outcome window for wakes intercom itself armed. Pi exposes no preflight-settled
   // signal (sendUserMessage is fire-and-forget and a handled preflight emits no event), so a
   // wake that never starts a run cannot be safely retried; the cutoff emits an honest
@@ -1580,7 +1600,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
     const entry = { from, message: receivedMessage, replyCommand, bodyText };
     // Busy without an agent run cannot steer; manual compaction can discard an appended custom entry.
-    if (heldInboundMessages.length > 0 || (!liveContext.isIdle() && (!agentRunning || (config.busyDelivery === "human-first" && liveContext.hasUI)))) {
+    if (!entry.message.noWake && shouldTriggerInboundMessage(entry, false) && !liveContext.isIdle() && agentRunning && liveContext.hasUI) {
+      // A wake that cannot start a turn right now must survive until the run settles
+      // instead of being injected into a turn that cannot provably consume it.
+      busyHeldWakeMessages.push(entry);
+      emitMessageReceipt(entry.message.id, "queued", "held until the running turn settles");
+    } else if (heldInboundMessages.length > 0 || (!liveContext.isIdle() && (!agentRunning || (config.busyDelivery === "human-first" && liveContext.hasUI)))) {
       holdIncomingBrokerMessage(entry, liveContext, messageGeneration);
     } else {
       deliverIncomingBrokerMessage(entry, liveContext, messageGeneration);
@@ -2228,6 +2253,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     lastPresenceRuntimeFallbackAlias = initialPresenceIdentity.runtimeFallbackAlias;
     agentRunning = false;
     expireHeldInboundMessages("session replaced before injection");
+    drainBusyHeldWakeMessages("session replaced before the held wake started a turn");
     activeTools.clear();
     startNamePoll();
     const startupGeneration = runtimeGeneration;
@@ -2365,6 +2391,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     replyTracker.reset();
     agentRunning = false;
     expireHeldInboundMessages("session shut down before injection");
+    drainBusyHeldWakeMessages("session ended before the held wake started a turn");
     // Flush before the client disconnects below so senders still hear the terminal outcome.
     retirePendingWake("session ended before the wake started a turn; message was injected and may still be retained");
     activeTools.clear();
@@ -2424,6 +2451,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     agentRunning = false;
     activeTools.clear();
     syncPresenceStatus();
+    flushBusyHeldWakeMessages();
   });
   pi.on("turn_start", (_event, ctx) => {
     let sessionId: string;
