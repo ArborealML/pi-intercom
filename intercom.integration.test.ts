@@ -6337,8 +6337,9 @@ test("a stale window cutoff does not release a reservation re-reserved by anothe
     assert.notEqual(ownLease, undefined, "intercom holds the reservation");
 
     // The window's clock passed without a run, and another extension re-reserved the slot
-    // before the delayed cutoff fired. The cutoff must release only its own lease.
-    const foreignSentAt = Date.now();
+    // before the delayed cutoff fired. The cutoff must release only its own lease. Derive the
+    // foreign timestamp from the captured own lease so a same-millisecond collision is impossible.
+    const foreignSentAt = (ownLease as number) + 12_000;
     reservations.set(sessionManager, { sessionId: sessionManager.getSessionId(), sentAt: foreignSentAt });
     const window = scheduled.find((entry) => entry.ms >= 5_000);
     assert.ok(window, "the outcome window timer");
