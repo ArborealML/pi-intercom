@@ -787,6 +787,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     // arms the same reservation inside sendIncomingMessage; agent_start releases it.
     if (wakeWithTriggerTurn) {
       reserveIdleWake(ctx.sessionManager);
+      idleWakeReservationOwned = true;
       armPendingWake(ctx.sessionManager, runtimeGeneration, cohort[0].message.id);
       for (const entry of cohort.slice(1)) {
         if (pendingWake && !pendingWake.cohort.includes(entry.message.id)) {
@@ -815,11 +816,21 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   };
   let pendingWake: PendingWake | null = null;
   let pendingWakeToken = 0;
+  // True while intercom itself holds the shared idle-wake reservation (reserveIdleWake call).
+  // Reset/shutdown release only an owned reservation; a foreign one (pi-subagents) is left alone.
+  let idleWakeReservationOwned = false;
   function retirePendingWake(detail: string): void {
     const instance = pendingWake;
     if (!instance) return;
     pendingWake = null;
     if (instance.timer) clearTimeout(instance.timer);
+    // A retired generation must not leave its reservation blocking the same session manager
+    // on reload/replacement within the shared window; the next wake would then be suppressed
+    // with no turn and no outcome timer.
+    if (idleWakeReservationOwned) {
+      idleWakeReservationOwned = false;
+      releaseIdleWake(instance.sessionManager);
+    }
     for (const messageId of instance.cohort) {
       emitMessageReceipt(messageId, "expired", detail);
     }
@@ -1521,6 +1532,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     // so wake an idle session there with a user prompt that runs the normal prompt lifecycle.
     if (!wakeWithTriggerTurn && triggerContext?.isIdle() && !isIdleWakePending(triggerContext.sessionManager)) {
       reserveIdleWake(triggerContext.sessionManager);
+      idleWakeReservationOwned = true;
       pi.sendUserMessage("New intercom message above.", { deliverAs: "steer" });
       armPendingWake(triggerContext.sessionManager, generation, entry.message.id);
     } else if (trigger && !entry.message.noWake && pendingWake
@@ -1529,6 +1541,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       // Wake-dependent eligible messages injected during the pending window share its outcome;
       // noWake and steer-only deliveries never join a wake cohort.
       pendingWake.cohort.push(entry.message.id);
+    } else if (wakeWithTriggerTurn && trigger && !entry.message.noWake
+      && triggerContext?.isIdle() === true && isIdleWakePending(triggerContext.sessionManager)
+      && !(pendingWake && pendingWake.sessionManager === triggerContext.sessionManager
+        && pendingWake.generation === generation)) {
+      // The direct trigger was suppressed by a reservation this window does not track
+      // (another extension's wake, or a stale one). Open a terminal-outcome window so a wake
+      // that never produces a turn still reports an honest cutoff instead of vanishing.
+      armPendingWake(triggerContext.sessionManager, generation, entry.message.id);
     }
     emitMessageReceipt(injectedMessage.id, "injected");
   }
@@ -2463,6 +2483,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return;
     }
     releaseIdleWake(ctx.sessionManager);
+    idleWakeReservationOwned = false;
     // A started run consumes the pending wake: the injected entries are in its context.
     consumePendingWake();
     agentRunning = true;

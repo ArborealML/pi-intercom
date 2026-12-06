@@ -6196,12 +6196,16 @@ test("a wake arriving during a deferred settled trigger joins the cohort instead
     assert.equal(harness.sentMessages.filter((entry) => entry.options?.triggerTurn === true).length, 1,
       "the newer wake must not trigger a second deferred turn");
 
-    // A started run consumes the cohort and releases the reservation; a later wake
-    // triggers normally again.
+    // A started run consumes the cohort and releases the reservation. Model the run as
+    // active (Pi reports non-idle mid-run), then settle it: a later wake triggers normally.
     await harness.emitLifecycle("agent_start");
-    assert.equal((await planner.send(worker.id, { messageId: "defer-w4", text: "Wake after the run started" })).delivered, true);
+    idleFlag = false;
+    await harness.emitLifecycle("agent_end");
+    idleFlag = true;
+    await harness.emitLifecycle("agent_settled");
+    assert.equal((await planner.send(worker.id, { messageId: "defer-w4", text: "Wake after the run settled" })).delivered, true);
     await waitForCondition(() => harness.sentMessages.length === 3, "the post-run delivery");
-    assert.deepEqual(harness.sentMessages[2]?.options, { triggerTurn: true }, "a wake after the run starts triggers again");
+    assert.deepEqual(harness.sentMessages[2]?.options, { triggerTurn: true }, "a wake after the run settles triggers again");
 
     // The stale window timer from the consumed cohort is inert: firing it must not
     // emit a premature terminal outcome for the drained messages.
@@ -6211,6 +6215,96 @@ test("a wake arriving during a deferred settled trigger joins the cohort instead
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.ok(!receipts.some((receipt) => receipt.includes(":expired")),
       "a consumed cohort receives no expired outcome");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a same-session reload after a deferred trigger releases the stale wake reservation", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  let running = false;
+  let idleFlag = true;
+  const harness = createExtensionHarness("reload-reservation-worker", { hasUI: true, isIdle: () => idleFlag });
+  captureExtensionTimers(t);
+  // The cross-extension contract that pi-subagents' parent wake reads and writes.
+  const reservations = (globalThis as Record<symbol, WeakMap<object, { sessionId: string; sentAt?: number }>>)[Symbol.for("pi.idle-wake.v1")];
+  const sessionManager = harness.ctx.sessionManager;
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "reload-w1" || receipt.messageId === "reload-w2") {
+      receipts.push(`${receipt.messageId}:${receipt.status}`);
+    }
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "reload-reservation-worker");
+
+    running = true;
+    idleFlag = false;
+    await harness.emitLifecycle("agent_start");
+    assert.equal((await planner.send(worker.id, { messageId: "reload-w1", text: "Wake during a run" })).delivered, true);
+    await waitForCondition(() => receipts.includes("reload-w1:queued"), "the busy-held receipt");
+    await harness.emitLifecycle("agent_end");
+    running = false;
+    idleFlag = true;
+    await harness.emitLifecycle("agent_settled");
+    await waitForCondition(() => receipts.includes("reload-w1:injected"), "the deferred trigger injection");
+    assert.notEqual(reservations.get(sessionManager)?.sentAt, undefined, "the deferred trigger holds the shared reservation");
+
+    // Same manager object and session id within the reservation window: the replacement
+    // must release the generation-owned reservation so the next wake can trigger again.
+    await harness.emitLifecycle("session_start");
+    assert.equal(reservations.get(sessionManager)?.sentAt, undefined, "the replacement releases the stale reservation");
+    await waitForCondition(() => receipts.includes("reload-w1:expired"), "the retired cohort terminal outcome");
+
+    await waitForSessionByName(planner, "reload-reservation-worker");
+    assert.equal((await planner.send(worker.id, { messageId: "reload-w2", text: "Wake after the reload" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 2, "the post-reload delivery");
+    assert.deepEqual(harness.sentMessages[1]?.options, { triggerTurn: true }, "a wake after the reload triggers again");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a direct wake suppressed by a foreign reservation reports a terminal outcome at the window cutoff", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("foreign-wake-worker", { hasUI: true, isIdle: () => true });
+  const scheduled = captureExtensionTimers(t);
+  // The cross-extension contract that pi-subagents' parent wake reads and writes.
+  const reservations = (globalThis as Record<symbol, WeakMap<object, { sessionId: string; sentAt?: number }>>)[Symbol.for("pi.idle-wake.v1")];
+  const sessionManager = harness.ctx.sessionManager;
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "foreign-w1") receipts.push(`${receipt.messageId}:${receipt.status}`);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "foreign-wake-worker");
+    // Another extension owns the shared idle-wake reservation; intercom has no window.
+    reservations.set(sessionManager, { sessionId: sessionManager.getSessionId(), sentAt: Date.now() });
+
+    assert.equal((await planner.send(worker.id, { messageId: "foreign-w1", text: "Wake during a foreign preflight" })).delivered, true);
+    await waitForCondition(() => receipts.includes("foreign-w1:injected"), "the suppressed injection");
+    assert.equal(harness.sentMessages.length, 1, "the suppressed wake injected exactly once");
+    assert.notEqual(harness.sentMessages[0]?.options?.triggerTurn, true, "a foreign reservation suppresses the second triggerTurn");
+    assert.deepEqual(harness.userMessages, [], "Pi 1.2.0 adds no wake line");
+
+    // The foreign preflight never starts a run: the cutoff must report an honest
+    // indeterminate outcome instead of letting the message vanish.
+    const window = scheduled.find((entry) => entry.ms >= 5_000);
+    assert.ok(window, "the terminal-outcome window timer was armed for the suppressed wake");
+    window.fn();
+    await waitForCondition(() => receipts.some((receipt) => receipt.startsWith("foreign-w1:expired")), "the cutoff outcome");
   } finally {
     unsubscribeReceipts();
     await harness.emitLifecycle("session_shutdown");
