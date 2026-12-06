@@ -771,6 +771,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     while (busyHeldWakeMessages.length > 0) {
       sendIncomingBrokerMessage(busyHeldWakeMessages.shift()!, "context", runtimeGeneration);
     }
+    // Admission only admits a busy-held wake when the ordinary queue is empty, so any
+    // coexisting ordinary entries are newer and must follow the cohort in FIFO order.
+    // Draining them here prevents the ordinary 100 ms timer from overtaking a Pi-deferred
+    // trigger whose turn has not started yet.
+    while (heldInboundMessages.length > 0) {
+      sendIncomingBrokerMessage(heldInboundMessages.shift()!, "context", runtimeGeneration);
+    }
+    if (heldInboundMessages.length === 0) clearHeldInboundTimer();
   }
   function drainBusyHeldWakeMessages(detail: string): void {
     for (const entry of busyHeldWakeMessages.splice(0)) {

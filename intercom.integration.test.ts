@@ -6109,6 +6109,50 @@ test("a wake held during a busy run starts exactly one turn after the run settle
   }
 });
 
+test("a settled busy-held wake co-drains newer ordinary holds behind it in FIFO order", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  let runActive = false;
+  let idleFlag = true;
+  const harness = createExtensionHarness("codrain-worker", { hasUI: true, isIdle: () => idleFlag });
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "co-w1" || receipt.messageId === "co-w2") {
+      receipts.push(`${receipt.messageId}:${receipt.status}`);
+    }
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "codrain-worker");
+
+    runActive = true;
+    idleFlag = false;
+    await harness.emitLifecycle("agent_start");
+    assert.equal((await planner.send(worker.id, { messageId: "co-w1", text: "Older busy-held wake" })).delivered, true);
+    await waitForCondition(() => receipts.some((receipt) => receipt === "co-w1:queued"), "the busy-held receipt");
+
+    // Pi stays non-idle before settlement; a newer message lands in the ordinary hold queue.
+    await harness.emitLifecycle("agent_end");
+    runActive = false;
+    assert.equal((await planner.send(worker.id, { messageId: "co-w2", text: "Newer ordinary hold" })).delivered, true);
+    await waitForCondition(() => receipts.some((receipt) => receipt === "co-w2:queued"), "the ordinary held receipt");
+    assert.equal(harness.sentMessages.length, 0, "nothing delivers before settlement");
+
+    idleFlag = true;
+    await harness.emitLifecycle("agent_settled");
+    await waitForCondition(() => harness.sentMessages.length === 2, "co-drained delivery");
+    assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true }, "the older busy-held wake triggers first");
+    assert.deepEqual(harness.sentMessages[1]?.options, { deliverAs: "nextTurn" }, "the newer ordinary hold follows as queued context");
+    await waitForCondition(() => receipts.includes("co-w1:injected") && receipts.includes("co-w2:injected"), "both injected receipts");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("a noWake message during a busy run is not held as a wake", { concurrency: false }, async (t) => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { planner, cleanup } = await setupClients();
