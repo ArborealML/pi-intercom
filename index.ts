@@ -829,6 +829,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     instance.timer.unref?.();
   }
   function dropHeldInboundMessage(messageId: string, receipt: { status: MessageReceiptStatus; detail?: string }): boolean {
+    const busyIndex = busyHeldWakeMessages.findIndex((entry) => entry.message.id === messageId);
+    if (busyIndex >= 0) {
+      busyHeldWakeMessages.splice(busyIndex, 1);
+      emitMessageReceipt(messageId, receipt.status, receipt.detail);
+      return true;
+    }
     const index = heldInboundMessages.findIndex((entry) => entry.message.id === messageId);
     if (index < 0) return false;
     heldInboundMessages.splice(index, 1);
@@ -1600,7 +1606,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
     const entry = { from, message: receivedMessage, replyCommand, bodyText };
     // Busy without an agent run cannot steer; manual compaction can discard an appended custom entry.
-    if (!entry.message.noWake && shouldTriggerInboundMessage(entry, false) && !liveContext.isIdle() && agentRunning && liveContext.hasUI) {
+    if (heldInboundMessages.length === 0 && config.busyDelivery !== "human-first"
+      && !entry.message.noWake && shouldTriggerInboundMessage(entry, false) && !liveContext.isIdle() && agentRunning && liveContext.hasUI) {
       // A wake that cannot start a turn right now must survive until the run settles
       // instead of being injected into a turn that cannot provably consume it.
       busyHeldWakeMessages.push(entry);
@@ -2230,6 +2237,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     clearNamePollTimer();
     rejectReplyWaiter(new Error("Session replaced"));
     replyTracker.reset();
+    // Terminal receipts for busy-held wakes must leave through the still-connected previous
+    // client before it is cleared and disconnected.
+    drainBusyHeldWakeMessages("session replaced before the held wake started a turn");
     if (previousClient) {
       client = null;
       void previousClient.disconnect().catch(() => undefined);
@@ -2253,7 +2263,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     lastPresenceRuntimeFallbackAlias = initialPresenceIdentity.runtimeFallbackAlias;
     agentRunning = false;
     expireHeldInboundMessages("session replaced before injection");
-    drainBusyHeldWakeMessages("session replaced before the held wake started a turn");
     activeTools.clear();
     startNamePoll();
     const startupGeneration = runtimeGeneration;
@@ -2430,6 +2439,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     activeTools.clear();
     syncPresenceStatus();
   });
+  // Pi keeps the session non-idle through agent_end and clears the run flag only when it
+  // emits agent_settled, so the busy-held wake queue drains there, never on agent_end.
+  pi.on("agent_settled", () => {
+    if (!getLiveContext()) {
+      return;
+    }
+    flushBusyHeldWakeMessages();
+  });
   pi.on("tool_execution_start", (event) => {
     if (!getLiveContext()) {
       return;
@@ -2451,7 +2468,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     agentRunning = false;
     activeTools.clear();
     syncPresenceStatus();
-    flushBusyHeldWakeMessages();
   });
   pi.on("turn_start", (_event, ctx) => {
     let sessionId: string;

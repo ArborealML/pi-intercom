@@ -6090,8 +6090,11 @@ test("a wake held during a busy run starts exactly one turn after the run settle
     await waitForCondition(() => receipts.some((receipt) => receipt.startsWith("queued:")), "the held receipt");
     assert.equal(harness.sentMessages.length, 0, "a held wake is not injected while the run is active");
 
-    running = false;
+    // Pi keeps the session non-idle through agent_end; the run flag clears at agent_settled.
     await harness.emitLifecycle("agent_end");
+    assert.equal(harness.sentMessages.length, 0, "agent_end alone must not drain the busy-held wake");
+    running = false;
+    await harness.emitLifecycle("agent_settled");
     await waitForCondition(() => harness.sentMessages.length === 1, "post-settle injection");
     await waitForCondition(() => receipts.includes("injected"), "the injected receipt");
     assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true }, "the settle delivers exactly one triggered turn");
