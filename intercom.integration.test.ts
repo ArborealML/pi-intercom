@@ -6312,6 +6312,102 @@ test("a direct wake suppressed by a foreign reservation reports a terminal outco
   }
 });
 
+test("a stale window cutoff does not release a reservation re-reserved by another extension", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("stale-window-worker", { hasUI: true, isIdle: () => true });
+  const scheduled = captureExtensionTimers(t);
+  // The cross-extension contract that pi-subagents' parent wake reads and writes.
+  const reservations = (globalThis as Record<symbol, WeakMap<object, { sessionId: string; sentAt?: number }>>)[Symbol.for("pi.idle-wake.v1")];
+  const sessionManager = harness.ctx.sessionManager;
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "stale-w1") receipts.push(receipt.status);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "stale-window-worker");
+
+    // Intercom arms its own wake: the reservation lease and the outcome window are open.
+    assert.equal((await planner.send(worker.id, { messageId: "stale-w1", text: "Wake" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "the injected wake");
+    const ownLease = reservations.get(sessionManager)?.sentAt;
+    assert.notEqual(ownLease, undefined, "intercom holds the reservation");
+
+    // The window's clock passed without a run, and another extension re-reserved the slot
+    // before the delayed cutoff fired. The cutoff must release only its own lease.
+    const foreignSentAt = Date.now();
+    reservations.set(sessionManager, { sessionId: sessionManager.getSessionId(), sentAt: foreignSentAt });
+    const window = scheduled.find((entry) => entry.ms >= 5_000);
+    assert.ok(window, "the outcome window timer");
+    window.fn();
+    await waitForCondition(() => receipts.includes("expired"), "the cutoff outcome");
+    assert.equal(reservations.get(sessionManager)?.sentAt, foreignSentAt, "the newer foreign reservation survives the stale cutoff");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a busy-held settle does not claim a foreign reservation and reload keeps it", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  let running = false;
+  let idleFlag = true;
+  const harness = createExtensionHarness("flush-foreign-worker", { hasUI: true, isIdle: () => idleFlag });
+  captureExtensionTimers(t);
+  // The cross-extension contract that pi-subagents' parent wake reads and writes.
+  const reservations = (globalThis as Record<symbol, WeakMap<object, { sessionId: string; sentAt?: number }>>)[Symbol.for("pi.idle-wake.v1")];
+  const sessionManager = harness.ctx.sessionManager;
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "flush-w1" || receipt.messageId === "flush-w2") {
+      receipts.push(`${receipt.messageId}:${receipt.status}`);
+    }
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "flush-foreign-worker");
+
+    running = true;
+    idleFlag = false;
+    await harness.emitLifecycle("agent_start");
+    assert.equal((await planner.send(worker.id, { messageId: "flush-w1", text: "Wake during a run" })).delivered, true);
+    await waitForCondition(() => receipts.includes("flush-w1:queued"), "the busy-held receipt");
+    await harness.emitLifecycle("agent_end");
+    running = false;
+
+    // Another extension reserves the idle slot after the run ends but before the settle.
+    const foreignSentAt = Date.now();
+    reservations.set(sessionManager, { sessionId: sessionManager.getSessionId(), sentAt: foreignSentAt });
+
+    idleFlag = true;
+    await harness.emitLifecycle("agent_settled");
+    await waitForCondition(() => receipts.includes("flush-w1:injected"), "the deferred trigger injection");
+    assert.deepEqual(harness.sentMessages[0]?.options, undefined, "the foreign reservation suppresses the trigger");
+    assert.equal(reservations.get(sessionManager)?.sentAt, foreignSentAt, "the settle does not claim the foreign slot");
+
+    // Same manager object and session id: the replacement retires the window but must
+    // leave the foreign reservation intact.
+    await harness.emitLifecycle("session_start");
+    assert.equal(reservations.get(sessionManager)?.sentAt, foreignSentAt, "the reload keeps the foreign reservation");
+
+    await waitForSessionByName(planner, "flush-foreign-worker");
+    assert.equal((await planner.send(worker.id, { messageId: "flush-w2", text: "Wake after the reload" })).delivered, true);
+    await waitForCondition(() => receipts.includes("flush-w2:injected"), "the post-reload delivery");
+    assert.equal(harness.sentMessages[1]?.options, undefined, "the foreign reservation still suppresses a second trigger");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("a noWake message during a busy run is not held as a wake", { concurrency: false }, async (t) => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { planner, cleanup } = await setupClients();

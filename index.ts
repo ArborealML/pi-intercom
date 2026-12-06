@@ -39,7 +39,7 @@ import { relaySenderName } from "./cross-machine-envelope.ts";
 import { runCommand, sendCrossMachine } from "./cross-machine-transport.ts";
 import { listMachineAgents, listSavedMachines, parseCrossMachineTarget } from "./cross-machine-discovery.ts";
 import { formatHandoverMessage, generateHandoverBody, readGitState } from "./handover.ts";
-import { isIdleWakePending, releaseIdleWake, reserveIdleWake } from "./idle-wake.ts";
+import { isIdleWakePending, releaseIdleWake, releaseIdleWakeIf, reserveIdleWake } from "./idle-wake.ts";
 import { attachmentFreshnessTag, pinFileAttachments } from "./attachment-freshness.ts";
 
 const INTERCOM_TOOL_NAME = "intercom";
@@ -786,9 +786,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     // arrival joins this cohort instead of submitting a second deferred trigger. Pre-1.2.0
     // arms the same reservation inside sendIncomingMessage; agent_start releases it.
     if (wakeWithTriggerTurn) {
-      reserveIdleWake(ctx.sessionManager);
-      idleWakeReservationOwned = true;
-      armPendingWake(ctx.sessionManager, runtimeGeneration, cohort[0].message.id);
+      // Never claim a slot another extension already holds: overwriting it would break
+      // that extension's exclusion and this generation must not release it either.
+      const lease = isIdleWakePending(ctx.sessionManager) ? undefined : reserveIdleWake(ctx.sessionManager);
+      armPendingWake(ctx.sessionManager, runtimeGeneration, cohort[0].message.id, lease);
       for (const entry of cohort.slice(1)) {
         if (pendingWake && !pendingWake.cohort.includes(entry.message.id)) {
           pendingWake.cohort.push(entry.message.id);
@@ -812,13 +813,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     sessionManager: { getSessionId(): string };
     generation: number;
     cohort: string[];
+    // The shared reservation timestamp this window reserved, or undefined when the slot
+    // was already held (foreign) or not claimed. Retire releases only this exact lease.
+    lease?: number;
     timer: NodeJS.Timeout | null;
   };
   let pendingWake: PendingWake | null = null;
   let pendingWakeToken = 0;
-  // True while intercom itself holds the shared idle-wake reservation (reserveIdleWake call).
-  // Reset/shutdown release only an owned reservation; a foreign one (pi-subagents) is left alone.
-  let idleWakeReservationOwned = false;
   function retirePendingWake(detail: string): void {
     const instance = pendingWake;
     if (!instance) return;
@@ -826,10 +827,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     if (instance.timer) clearTimeout(instance.timer);
     // A retired generation must not leave its reservation blocking the same session manager
     // on reload/replacement within the shared window; the next wake would then be suppressed
-    // with no turn and no outcome timer.
-    if (idleWakeReservationOwned) {
-      idleWakeReservationOwned = false;
-      releaseIdleWake(instance.sessionManager);
+    // with no turn and no outcome timer. Release only this window's exact lease: if the
+    // shared slot was re-reserved since (a newer foreign wake), the current value differs
+    // and must survive.
+    if (instance.lease !== undefined) {
+      releaseIdleWakeIf(instance.sessionManager, instance.lease);
     }
     for (const messageId of instance.cohort) {
       emitMessageReceipt(messageId, "expired", detail);
@@ -841,19 +843,22 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     pendingWake = null;
     if (instance.timer) clearTimeout(instance.timer);
   }
-  function armPendingWake(sessionManager: { getSessionId(): string }, generation: number, messageId: string): void {
+  function armPendingWake(sessionManager: { getSessionId(): string }, generation: number, messageId: string, lease?: number): void {
     // Re-arming while an instance is open (the shared reservation expired without a run)
     // merges the cohort into a fresh window instead of emitting a premature outcome.
     const previous = pendingWake;
-    const mergedCohort = previous && previous.sessionManager === sessionManager && previous.generation === generation
-      ? [...previous.cohort]
-      : [];
+    const sameWindow = Boolean(previous && previous.sessionManager === sessionManager && previous.generation === generation);
+    const mergedCohort = sameWindow ? [...previous!.cohort] : [];
+    // A merge keeps the earlier window's lease when this arm did not claim a reservation
+    // (the slot was foreign), so retire still releases exactly what intercom reserved.
+    const effectiveLease = lease ?? (sameWindow ? previous!.lease : undefined);
     consumePendingWake();
     const instance: PendingWake = {
       token: ++pendingWakeToken,
       sessionManager,
       generation,
       cohort: mergedCohort.includes(messageId) ? mergedCohort : [...mergedCohort, messageId],
+      lease: effectiveLease,
       timer: null,
     };
     pendingWake = instance;
@@ -1531,10 +1536,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     // Pi before 1.2.0 skips before_agent_start for sendMessage({ triggerTurn: true }) turns (pi#5581),
     // so wake an idle session there with a user prompt that runs the normal prompt lifecycle.
     if (!wakeWithTriggerTurn && triggerContext?.isIdle() && !isIdleWakePending(triggerContext.sessionManager)) {
-      reserveIdleWake(triggerContext.sessionManager);
-      idleWakeReservationOwned = true;
+      const lease = reserveIdleWake(triggerContext.sessionManager);
       pi.sendUserMessage("New intercom message above.", { deliverAs: "steer" });
-      armPendingWake(triggerContext.sessionManager, generation, entry.message.id);
+      armPendingWake(triggerContext.sessionManager, generation, entry.message.id, lease);
     } else if (trigger && !entry.message.noWake && pendingWake
       && pendingWake.sessionManager === triggerContext?.sessionManager && pendingWake.generation === generation
       && !pendingWake.cohort.includes(entry.message.id)) {
@@ -2483,7 +2487,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return;
     }
     releaseIdleWake(ctx.sessionManager);
-    idleWakeReservationOwned = false;
     // A started run consumes the pending wake: the injected entries are in its context.
     consumePendingWake();
     agentRunning = true;

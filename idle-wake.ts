@@ -25,10 +25,22 @@ export function isIdleWakePending(sessionManager: SessionRef): boolean {
   return sentAt !== undefined && Date.now() - sentAt < WAKE_PENDING_MS;
 }
 
-export function reserveIdleWake(sessionManager: SessionRef): void {
-  reservationFor(sessionManager).sentAt = Date.now();
+// Returns the timestamp of the reservation it just set. A caller that wants to release
+// conditionally keeps this value and passes it to releaseIdleWakeIf.
+export function reserveIdleWake(sessionManager: SessionRef): number {
+  const reservation = reservationFor(sessionManager);
+  reservation.sentAt = Date.now();
+  return reservation.sentAt;
 }
 
 export function releaseIdleWake(sessionManager: SessionRef): void {
   reservationFor(sessionManager).sentAt = undefined;
+}
+
+// Clears the reservation only while it is still the one identified by sentAt. A newer
+// reservation (for example another extension re-reserving after this one expired) is
+// left intact, so a stale window can never release a live foreign wake.
+export function releaseIdleWakeIf(sessionManager: SessionRef, sentAt: number): void {
+  const current = reservations.get(sessionManager);
+  if (current && current.sentAt === sentAt) current.sentAt = undefined;
 }
