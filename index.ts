@@ -764,10 +764,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     if (busyHeldWakeMessages.length === 0) return;
     const ctx = runtimeContext;
     if (!ctx || !getLiveContext(ctx, runtimeGeneration) || agentRunning || !ctx.isIdle()) return;
+    // One trigger per cohort: the first delivery wakes the session, and the remaining
+    // eligible entries ride the settled turn as queued context instead of starting
+    // competing deferred turns.
+    deliverIncomingBrokerMessage(busyHeldWakeMessages.shift()!, ctx, runtimeGeneration);
     while (busyHeldWakeMessages.length > 0) {
-      // The first delivery wakes the session; later eligible entries coalesce into that
-      // pending wake instead of starting competing turns.
-      deliverIncomingBrokerMessage(busyHeldWakeMessages.shift()!, ctx, runtimeGeneration);
+      sendIncomingBrokerMessage(busyHeldWakeMessages.shift()!, "context", runtimeGeneration);
     }
   }
   function drainBusyHeldWakeMessages(detail: string): void {
@@ -1487,7 +1489,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         display: true,
         details: deliveredEntry,
       },
-      startTurn ? { triggerTurn: true } : trigger ? undefined : { deliverAs: "steer" }
+      startTurn ? { triggerTurn: true } : delivery === "context" ? { deliverAs: "nextTurn" } : trigger ? undefined : { deliverAs: "steer" }
     );
     // Pi before 1.2.0 skips before_agent_start for sendMessage({ triggerTurn: true }) turns (pi#5581),
     // so wake an idle session there with a user prompt that runs the normal prompt lifecycle.
@@ -1504,7 +1506,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     emitMessageReceipt(injectedMessage.id, "injected");
   }
-  function sendIncomingBrokerMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer", generation = runtimeGeneration): void {
+  function sendIncomingBrokerMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer" | "context", generation = runtimeGeneration): void {
     sendIncomingMessage(entry, delivery, generation);
   }
   function deliverIncomingBrokerMessage(entry: InboundMessageEntry, ctx: ExtensionContext, generation: number): void {
@@ -1539,6 +1541,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   }
   function flushHeldInboundMessages(ctx: ExtensionContext, generation: number): void {
     if (!getLiveContext(ctx, generation)) return;
+    // While busy-held wakes wait for settle, the ordinary queue must not let a newer
+    // message overtake an older held wake.
+    if (busyHeldWakeMessages.length > 0) return;
     if (config.busyDelivery === "human-first" && ctx.hasUI) {
       if (ctx.isIdle() && !isIdleWakePending(ctx.sessionManager) && heldInboundMessages.length > 0) {
         deliverIncomingBrokerMessage(heldInboundMessages.shift()!, ctx, generation);

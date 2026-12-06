@@ -6076,7 +6076,9 @@ test("a wake held during a busy run starts exactly one turn after the run settle
   const harness = createExtensionHarness("busy-held-wake", { hasUI: true, isIdle: () => !running });
   const receipts: string[] = [];
   const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
-    if (receipt.messageId === "busy-held") receipts.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+    if (receipt.messageId === "busy-held" || receipt.messageId === "busy-held-2") {
+      receipts.push(`${receipt.messageId}:${receipt.status}`);
+    }
   });
 
   try {
@@ -6087,7 +6089,8 @@ test("a wake held during a busy run starts exactly one turn after the run settle
     await harness.emitLifecycle("agent_start");
     running = true;
     assert.equal((await planner.send(worker.id, { messageId: "busy-held", text: "Wake during a run" })).delivered, true);
-    await waitForCondition(() => receipts.some((receipt) => receipt.startsWith("queued:")), "the held receipt");
+    assert.equal((await planner.send(worker.id, { messageId: "busy-held-2", text: "Second wake during the run" })).delivered, true);
+    await waitForCondition(() => receipts.some((receipt) => receipt.endsWith(":queued")), "the held receipt");
     assert.equal(harness.sentMessages.length, 0, "a held wake is not injected while the run is active");
 
     // Pi keeps the session non-idle through agent_end; the run flag clears at agent_settled.
@@ -6095,9 +6098,10 @@ test("a wake held during a busy run starts exactly one turn after the run settle
     assert.equal(harness.sentMessages.length, 0, "agent_end alone must not drain the busy-held wake");
     running = false;
     await harness.emitLifecycle("agent_settled");
-    await waitForCondition(() => harness.sentMessages.length === 1, "post-settle injection");
-    await waitForCondition(() => receipts.includes("injected"), "the injected receipt");
+    await waitForCondition(() => harness.sentMessages.length === 2, "post-settle injection");
+    await waitForCondition(() => receipts.includes("busy-held:injected") && receipts.includes("busy-held-2:injected"), "the injected receipts");
     assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true }, "the settle delivers exactly one triggered turn");
+    assert.deepEqual(harness.sentMessages[1]?.options, { deliverAs: "nextTurn" }, "the coalesced wake rides the settled turn as queued context");
   } finally {
     unsubscribeReceipts();
     await harness.emitLifecycle("session_shutdown");
