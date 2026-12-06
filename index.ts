@@ -755,6 +755,59 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   let agentRunning = false;
   const heldInboundMessages: InboundMessageEntry[] = [];
   let heldInboundTimer: NodeJS.Timeout | null = null;
+  // Terminal outcome window for wakes intercom itself armed. Pi exposes no preflight-settled
+  // signal (sendUserMessage is fire-and-forget and a handled preflight emits no event), so a
+  // wake that never starts a run cannot be safely retried; the cutoff emits an honest
+  // indeterminate outcome instead. The window matches idle-wake.ts WAKE_PENDING_MS.
+  const WAKE_OUTCOME_WINDOW_MS = 10_000;
+  const WAKE_OUTCOME_NO_RUN_DETAIL = "wake did not start a turn within the window; message was injected and may still be retained; no run observed by cutoff";
+  type PendingWake = {
+    token: number;
+    sessionManager: { getSessionId(): string };
+    generation: number;
+    cohort: string[];
+    timer: NodeJS.Timeout | null;
+  };
+  let pendingWake: PendingWake | null = null;
+  let pendingWakeToken = 0;
+  function retirePendingWake(detail: string): void {
+    const instance = pendingWake;
+    if (!instance) return;
+    pendingWake = null;
+    if (instance.timer) clearTimeout(instance.timer);
+    for (const messageId of instance.cohort) {
+      emitMessageReceipt(messageId, "expired", detail);
+    }
+  }
+  function consumePendingWake(): void {
+    const instance = pendingWake;
+    if (!instance) return;
+    pendingWake = null;
+    if (instance.timer) clearTimeout(instance.timer);
+  }
+  function armPendingWake(sessionManager: { getSessionId(): string }, generation: number, messageId: string): void {
+    // Re-arming while an instance is open (the shared reservation expired without a run)
+    // merges the cohort into a fresh window instead of emitting a premature outcome.
+    const previous = pendingWake;
+    const mergedCohort = previous && previous.sessionManager === sessionManager && previous.generation === generation
+      ? [...previous.cohort]
+      : [];
+    consumePendingWake();
+    const instance: PendingWake = {
+      token: ++pendingWakeToken,
+      sessionManager,
+      generation,
+      cohort: mergedCohort.includes(messageId) ? mergedCohort : [...mergedCohort, messageId],
+      timer: null,
+    };
+    pendingWake = instance;
+    instance.timer = setTimeout(() => {
+      // Stale callbacks after retire/re-arm are inert; only the current instance acts.
+      if (pendingWake !== instance) return;
+      retirePendingWake(WAKE_OUTCOME_NO_RUN_DETAIL);
+    }, WAKE_OUTCOME_WINDOW_MS);
+    instance.timer.unref?.();
+  }
   function dropHeldInboundMessage(messageId: string, receipt: { status: MessageReceiptStatus; detail?: string }): boolean {
     const index = heldInboundMessages.findIndex((entry) => entry.message.id === messageId);
     if (index < 0) return false;
@@ -1415,6 +1468,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     if (!wakeWithTriggerTurn && triggerContext?.isIdle() && !isIdleWakePending(triggerContext.sessionManager)) {
       reserveIdleWake(triggerContext.sessionManager);
       pi.sendUserMessage("New intercom message above.", { deliverAs: "steer" });
+      armPendingWake(triggerContext.sessionManager, generation, entry.message.id);
+    } else if (trigger && !entry.message.noWake && pendingWake
+      && pendingWake.sessionManager === triggerContext?.sessionManager && pendingWake.generation === generation
+      && !pendingWake.cohort.includes(entry.message.id)) {
+      // Wake-dependent eligible messages injected during the pending window share its outcome;
+      // noWake and steer-only deliveries never join a wake cohort.
+      pendingWake.cohort.push(entry.message.id);
     }
     emitMessageReceipt(injectedMessage.id, "injected");
   }
@@ -2131,6 +2191,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   function startSessionRuntime(ctx: ExtensionContext): void {
     const previousClient = client;
     failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session replaced");
+    // Flush the pending wake cohort while the previous client is still connected.
+    retirePendingWake("session replaced before the wake started a turn; message was injected and may still be retained");
     shuttingDown = false;
     disposed = false;
     runtimeStarted = true;
@@ -2303,6 +2365,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     replyTracker.reset();
     agentRunning = false;
     expireHeldInboundMessages("session shut down before injection");
+    // Flush before the client disconnects below so senders still hear the terminal outcome.
+    retirePendingWake("session ended before the wake started a turn; message was injected and may still be retained");
     activeTools.clear();
     if (client) {
       await client.disconnect();
@@ -2332,6 +2396,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return;
     }
     releaseIdleWake(ctx.sessionManager);
+    // A started run consumes the pending wake: the injected entries are in its context.
+    consumePendingWake();
     agentRunning = true;
     if (runtimeContext) flushHeldInboundMessages(runtimeContext, runtimeGeneration);
     activeTools.clear();

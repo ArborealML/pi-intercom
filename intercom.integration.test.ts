@@ -569,6 +569,29 @@ async function waitForCondition(condition: () => boolean, description: string): 
   assert.ok(condition(), `Timed out waiting for ${description}`);
 }
 
+// Captures timers scheduled by the extension itself (index.ts), skipping the in-process
+// client's own request timeouts, so a test can fire a bounded retry window deterministically.
+function captureExtensionTimers(t: { mock: { method: Function } }) {
+  const realSetTimeout = globalThis.setTimeout;
+  const scheduled: Array<{ fn: () => void; ms: number; unref: () => void }> = [];
+  t.mock.method(globalThis, "setTimeout", ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    // Only the immediate caller matters: the extension arms timers from index.ts, while the
+    // in-process client's request timeouts come from broker/client.ts frames.
+    // Frame 0 is the Error, frame 1 this wrapper, and the mock tracker may insert its own
+    // frame; the real caller is the first frame after any node:internal mock frame.
+    const frames = (new Error().stack ?? "").split("\n");
+    const mockIndex = frames.findIndex((frame) => frame.includes("node:internal"));
+    const callerFrame = frames[mockIndex >= 0 ? mockIndex + 1 : 2] ?? "";
+    if (typeof ms === "number" && ms >= 5_000 && callerFrame.includes("index.ts")) {
+      const entry = { fn: () => (fn as (...args: unknown[]) => void)(...rest), ms, unref: () => {} };
+      scheduled.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    }
+    return realSetTimeout(fn, ms ?? 0, ...rest);
+  }) as typeof globalThis.setTimeout);
+  return scheduled;
+}
+
 async function waitForReplyMessage(messages: Message[], messageId: string, timeoutMs = 3000): Promise<Message> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -5800,6 +5823,247 @@ test("a wake prompt that never starts a run stops blocking later wakes after its
     await waitForCondition(() => harness.sentMessages.length === 3, "third relay message");
     assert.equal(harness.userMessages.length, 2, "an expired wake must not block the next one");
   } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("an idle wake whose preflight never starts a run reports a durable indeterminate outcome", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("orphan-wake-worker", { hasUI: true, isIdle: () => true });
+  // Capture the wake-window timer instead of waiting out the real window.
+  const scheduled = captureExtensionTimers(t);
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "orphan-wake") receipts.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "orphan-wake-worker");
+
+    assert.equal((await planner.send(worker.id, { messageId: "orphan-wake", text: "Handle this" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "injected message");
+    assert.deepEqual(harness.userMessages, ["New intercom message above."]);
+    await waitForCondition(() => receipts.includes("injected"), "the injected receipt");
+
+    // The wake prompt's preflight was handled, so no agent_start ever arrives.
+    const windowTimer = scheduled.find((entry) => entry.ms >= 5_000);
+    assert.ok(windowTimer, "a wake must schedule a window outcome without a started run");
+    windowTimer!.fn();
+    assert.equal(harness.userMessages.length, 1, "an indeterminate wake must not blind-retry the prompt");
+    await waitForCondition(() => receipts.some((receipt) => receipt.startsWith("expired:")), "the terminal outcome receipt");
+    const outcome = receipts.find((receipt) => receipt.startsWith("expired:"))!;
+    assert.match(outcome, /no run observed|within the window/i);
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a wake-window cohort shares one terminal outcome and excludes noWake messages", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("cohort-wake-worker", { hasUI: true, isIdle: () => true });
+  const scheduled = captureExtensionTimers(t);
+  const receipts = new Map<string, string[]>();
+  const track = (id: string) => (_from: unknown, receipt: { messageId: string; status: string; detail?: string }) => {
+    if (receipt.messageId !== id) return;
+    const list = receipts.get(id) ?? [];
+    list.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+    receipts.set(id, list);
+  };
+  const unsubscribeA = planner.onMessageReceipt(track("cohort-a"));
+  const unsubscribeB = planner.onMessageReceipt(track("cohort-b"));
+  const unsubscribeC = planner.onMessageReceipt(track("cohort-c"));
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "cohort-wake-worker");
+
+    assert.equal((await planner.send(worker.id, { messageId: "cohort-a", text: "First" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "first injected message");
+    assert.equal((await planner.send(worker.id, { messageId: "cohort-b", text: "Second" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 2, "second injected message");
+    assert.equal((await planner.send(worker.id, { messageId: "cohort-c", text: "FYI only", noWake: true })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 3, "no-wake injected message");
+    assert.equal(harness.userMessages.length, 1, "one wake covers the pending window");
+
+    scheduled.find((entry) => entry.ms >= 5_000)?.fn();
+    await waitForCondition(() => (receipts.get("cohort-a") ?? []).some((receipt) => receipt.startsWith("expired:"))
+      && (receipts.get("cohort-b") ?? []).some((receipt) => receipt.startsWith("expired:")), "cohort terminal outcomes");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok((receipts.get("cohort-c") ?? []).every((receipt) => !receipt.startsWith("expired:")),
+      "a noWake message must not receive the wake outcome");
+  } finally {
+    unsubscribeA();
+    unsubscribeB();
+    unsubscribeC();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("shutdown flushes a terminal outcome for a wake that never started a run", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("shutdown-wake-worker", { hasUI: true, isIdle: () => true });
+  captureExtensionTimers(t);
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "shutdown-wake") receipts.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "shutdown-wake-worker");
+
+    assert.equal((await planner.send(worker.id, { messageId: "shutdown-wake", text: "Handle this" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "injected message");
+    await waitForCondition(() => receipts.includes("injected"), "the injected receipt");
+
+    await harness.emitLifecycle("session_shutdown");
+    await waitForCondition(() => receipts.some((receipt) => receipt.startsWith("expired:")), "the shutdown outcome receipt");
+  } finally {
+    unsubscribeReceipts();
+    await cleanup();
+  }
+});
+
+test("re-arming after window expiry retires the stale instance without duplicate outcomes", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("rearm-wake-worker", { hasUI: true, isIdle: () => true });
+  const realNow = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, "now", () => realNow() + offset);
+  const scheduled = captureExtensionTimers(t);
+  const receipts = new Map<string, string[]>();
+  const track = (id: string) => (_from: unknown, receipt: { messageId: string; status: string; detail?: string }) => {
+    if (receipt.messageId !== id) return;
+    const list = receipts.get(id) ?? [];
+    list.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+    receipts.set(id, list);
+  };
+  const unsubscribeA = planner.onMessageReceipt(track("rearm-a"));
+  const unsubscribeB = planner.onMessageReceipt(track("rearm-b"));
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "rearm-wake-worker");
+
+    assert.equal((await planner.send(worker.id, { messageId: "rearm-a", text: "First" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "first injected message");
+    const staleTimer = scheduled.find((entry) => entry.ms >= 5_000);
+    assert.ok(staleTimer, "the first wake schedules a window outcome");
+
+    // The shared reservation expires without any run, so the next message arms a fresh window.
+    offset += 10_001;
+    assert.equal((await planner.send(worker.id, { messageId: "rearm-b", text: "Second" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 2, "second injected message");
+    assert.equal(harness.userMessages.length, 2, "the fresh window re-wakes");
+
+    const freshTimer = scheduled.filter((entry) => entry.ms >= 5_000).at(-1)!;
+    freshTimer.fn();
+    await waitForCondition(() => (receipts.get("rearm-a") ?? []).some((receipt) => receipt.startsWith("expired:"))
+      && (receipts.get("rearm-b") ?? []).some((receipt) => receipt.startsWith("expired:")), "merged cohort outcomes");
+    staleTimer!.fn();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((receipts.get("rearm-a") ?? []).filter((receipt) => receipt.startsWith("expired:")).length, 1,
+      "a stale window callback must not duplicate the outcome");
+  } finally {
+    unsubscribeA();
+    unsubscribeB();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("a started run consumes the idle wake without a retry or a failure outcome", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("started-wake-worker", { hasUI: true, isIdle: () => true });
+  const scheduled = captureExtensionTimers(t);
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "started-wake") receipts.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "started-wake-worker");
+
+    assert.equal((await planner.send(worker.id, { messageId: "started-wake", text: "Handle this" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "injected message");
+    assert.deepEqual(harness.userMessages, ["New intercom message above."]);
+
+    // The preflight starts the run this time, so the wake is consumed.
+    await harness.emitLifecycle("agent_start");
+    await harness.emitLifecycle("agent_end");
+    scheduled.find((entry) => entry.ms >= 5_000)?.fn();
+    assert.deepEqual(harness.userMessages, ["New intercom message above."], "a started run must not trigger a retry wake");
+    assert.ok(!receipts.some((receipt) => receipt.startsWith("expired:")), "a started run must not report a wake failure");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("session replacement flushes a terminal outcome for a pending wake cohort", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("replace-wake-worker", { hasUI: true, isIdle: () => true });
+  const scheduled = captureExtensionTimers(t);
+  const receipts = new Map<string, string[]>();
+  const track = (id: string) => (_from: unknown, receipt: { messageId: string; status: string; detail?: string }) => {
+    if (receipt.messageId !== id) return;
+    const list = receipts.get(id) ?? [];
+    list.push(receipt.detail ? `${receipt.status}:${receipt.detail}` : receipt.status);
+    receipts.set(id, list);
+  };
+  const unsubscribeA = planner.onMessageReceipt(track("replace-a"));
+  const unsubscribeB = planner.onMessageReceipt(track("replace-b"));
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.1.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "replace-wake-worker");
+
+    assert.equal((await planner.send(worker.id, { messageId: "replace-a", text: "First" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "first injected message");
+    assert.equal((await planner.send(worker.id, { messageId: "replace-b", text: "Second" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 2, "second injected message");
+    assert.equal(harness.userMessages.length, 1, "one wake covers the pending window");
+
+    // Replace the session without session_shutdown; the old client is still connected at entry.
+    const replacementCtx = {
+      ...harness.ctx,
+      sessionManager: { getSessionId: () => "session-replacement-worker" },
+    };
+    await harness.emitLifecycle("session_start", {}, replacementCtx);
+    await waitForCondition(() => (receipts.get("replace-a") ?? []).some((receipt) => receipt.startsWith("expired:"))
+      && (receipts.get("replace-b") ?? []).some((receipt) => receipt.startsWith("expired:")),
+    "replacement terminal outcomes on the old connection");
+
+    // The outstanding old window callback must stay inert after the flush.
+    scheduled.find((entry) => entry.ms >= 5_000)?.fn();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    for (const id of ["replace-a", "replace-b"]) {
+      assert.equal((receipts.get(id) ?? []).filter((receipt) => receipt.startsWith("expired:")).length, 1,
+        `${id} must receive exactly one terminal outcome`);
+    }
+    assert.equal(harness.userMessages.length, 1, "replacement must not emit another wake prompt");
+  } finally {
+    unsubscribeA();
+    unsubscribeB();
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
   }
