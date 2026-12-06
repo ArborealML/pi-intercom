@@ -767,9 +767,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     // One trigger per cohort: the first delivery wakes the session, and the remaining
     // eligible entries ride the settled turn as queued context instead of starting
     // competing deferred turns.
-    deliverIncomingBrokerMessage(busyHeldWakeMessages.shift()!, ctx, runtimeGeneration);
-    while (busyHeldWakeMessages.length > 0) {
-      sendIncomingBrokerMessage(busyHeldWakeMessages.shift()!, "context", runtimeGeneration);
+    const cohort = busyHeldWakeMessages.splice(0);
+    deliverIncomingBrokerMessage(cohort[0], ctx, runtimeGeneration);
+    for (const entry of cohort.slice(1)) {
+      sendIncomingBrokerMessage(entry, "context", runtimeGeneration);
     }
     // Admission only admits a busy-held wake when the ordinary queue is empty, so any
     // coexisting ordinary entries are newer and must follow the cohort in FIFO order.
@@ -779,6 +780,20 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       sendIncomingBrokerMessage(heldInboundMessages.shift()!, "context", runtimeGeneration);
     }
     if (heldInboundMessages.length === 0) clearHeldInboundTimer();
+    // Pi defers the triggerTurn prompt until its async preflight settles, so the session
+    // still reads idle with no run after this drain. Reserve the shared idle-wake slot
+    // and open the terminal-outcome window scoped to this generation, so a newer eligible
+    // arrival joins this cohort instead of submitting a second deferred trigger. Pre-1.2.0
+    // arms the same reservation inside sendIncomingMessage; agent_start releases it.
+    if (wakeWithTriggerTurn) {
+      reserveIdleWake(ctx.sessionManager);
+      armPendingWake(ctx.sessionManager, runtimeGeneration, cohort[0].message.id);
+      for (const entry of cohort.slice(1)) {
+        if (pendingWake && !pendingWake.cohort.includes(entry.message.id)) {
+          pendingWake.cohort.push(entry.message.id);
+        }
+      }
+    }
   }
   function drainBusyHeldWakeMessages(detail: string): void {
     for (const entry of busyHeldWakeMessages.splice(0)) {
@@ -1489,7 +1504,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const deliveryMetadata = formatInboundDeliveryMetadata(injectedMessage);
     const trigger = delivery === "trigger" && shouldTriggerInboundMessage(entry, forceTrigger);
     const triggerContext = trigger ? getLiveContext(runtimeContext, generation) : undefined;
-    const startTurn = wakeWithTriggerTurn && triggerContext?.isIdle() === true;
+    // A live idle-wake reservation (our own deferred trigger or another extension's wake)
+    // means a turn is already in flight; a second triggerTurn would duplicate the wake.
+    const startTurn = wakeWithTriggerTurn && triggerContext?.isIdle() === true
+      && !isIdleWakePending(triggerContext.sessionManager);
     pi.sendMessage(
       {
         customType: "intercom_message",

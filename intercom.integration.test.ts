@@ -6153,6 +6153,71 @@ test("a settled busy-held wake co-drains newer ordinary holds behind it in FIFO 
   }
 });
 
+test("a wake arriving during a deferred settled trigger joins the cohort instead of triggering a second turn", { concurrency: false }, async (t) => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  let running = false;
+  let idleFlag = true;
+  const harness = createExtensionHarness("defer-window-worker", { hasUI: true, isIdle: () => idleFlag });
+  const scheduled = captureExtensionTimers(t);
+  const receipts: string[] = [];
+  const unsubscribeReceipts = planner.onMessageReceipt((_from, receipt) => {
+    if (receipt.messageId === "defer-w1" || receipt.messageId === "defer-w3") {
+      receipts.push(`${receipt.messageId}:${receipt.status}`);
+    }
+  });
+
+  try {
+    piIntercomExtension(harness.pi as never, "1.2.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "defer-window-worker");
+
+    running = true;
+    idleFlag = false;
+    await harness.emitLifecycle("agent_start");
+    assert.equal((await planner.send(worker.id, { messageId: "defer-w1", text: "Wake during a run" })).delivered, true);
+    await waitForCondition(() => receipts.includes("defer-w1:queued"), "the busy-held receipt");
+
+    // Settlement drains the busy-held wake; Pi defers the triggerTurn prompt, so the
+    // session still reads idle with no run when a newer eligible wake arrives.
+    await harness.emitLifecycle("agent_end");
+    running = false;
+    idleFlag = true;
+    await harness.emitLifecycle("agent_settled");
+    await waitForCondition(() => receipts.includes("defer-w1:injected"), "the deferred trigger injection");
+    assert.equal(harness.sentMessages.length, 1, "only the busy-held wake delivered so far");
+    assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true }, "the busy-held wake triggers");
+
+    // The race under repair: W3 sees idle with no run and must not submit a second
+    // triggerTurn; it injects and joins the pending wake cohort instead.
+    assert.equal((await planner.send(worker.id, { messageId: "defer-w3", text: "Newer wake in the deferred window" })).delivered, true);
+    await waitForCondition(() => receipts.includes("defer-w3:injected"), "the joining wake injection");
+    assert.equal(harness.sentMessages.length, 2, "the joining wake injected alongside the deferred trigger");
+    assert.equal(harness.sentMessages.filter((entry) => entry.options?.triggerTurn === true).length, 1,
+      "the newer wake must not trigger a second deferred turn");
+
+    // A started run consumes the cohort and releases the reservation; a later wake
+    // triggers normally again.
+    await harness.emitLifecycle("agent_start");
+    assert.equal((await planner.send(worker.id, { messageId: "defer-w4", text: "Wake after the run started" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 3, "the post-run delivery");
+    assert.deepEqual(harness.sentMessages[2]?.options, { triggerTurn: true }, "a wake after the run starts triggers again");
+
+    // The stale window timer from the consumed cohort is inert: firing it must not
+    // emit a premature terminal outcome for the drained messages.
+    const window = scheduled.find((entry) => entry.ms >= 5_000);
+    assert.ok(window, "the terminal-outcome window timer was armed");
+    window.fn();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(!receipts.some((receipt) => receipt.includes(":expired")),
+      "a consumed cohort receives no expired outcome");
+  } finally {
+    unsubscribeReceipts();
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
 test("a noWake message during a busy run is not held as a wake", { concurrency: false }, async (t) => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { planner, cleanup } = await setupClients();
